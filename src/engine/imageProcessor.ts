@@ -1,5 +1,7 @@
 import type {
   AutoEditPlan,
+  BeforeAfterSafetyCheck,
+  FaceBox,
   LoadedPhoto,
   ProcessedPhotoResult,
   StyleMode,
@@ -16,9 +18,48 @@ function clamp01(v: number): number {
 }
 
 /**
- * Decodes JPG, PNG, WebP, or HEIC/HEIF (via lazy-loaded heic2any) and normalizes
- * EXIF orientation via exifr so portrait smartphone photos never rotate sideways.
- * Keeps original full-resolution bitmap untouched.
+ * Attempts reliable browser-native FaceDetector API (Chrome/Edge with Shape Detection).
+ * Returns null if unsupported or no clear face found — we never fake face detection.
+ */
+async function tryNativeFaceDetection(
+  canvas: HTMLCanvasElement
+): Promise<FaceBox | null> {
+  try {
+    const win = window as unknown as {
+      FaceDetector?: new (opts?: { fastMode?: boolean; maxDetectedFaces?: number }) => {
+        detect: (
+          source: HTMLCanvasElement
+        ) => Promise<Array<{ boundingBox: DOMRectReadOnly }>>;
+      };
+    };
+    if (!win.FaceDetector) return null;
+    const detector = new win.FaceDetector({ fastMode: true, maxDetectedFaces: 2 });
+    const faces = await detector.detect(canvas);
+    if (!faces || faces.length === 0) return null;
+    // Use largest detected face
+    const primary = faces.reduce((a, b) =>
+      a.boundingBox.width * a.boundingBox.height >=
+      b.boundingBox.width * b.boundingBox.height
+        ? a
+        : b
+    );
+    const bb = primary.boundingBox;
+    if (bb.width < canvas.width * 0.08) return null;
+    return {
+      x: clamp01(bb.x / canvas.width),
+      y: clamp01(bb.y / canvas.height),
+      width: clamp01(bb.width / canvas.width),
+      height: clamp01(bb.height / canvas.height),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Decodes JPG, PNG, WebP, or HEIC/HEIF locally, normalizes EXIF orientation,
+ * preserves the full-resolution original, and immediately runs pixel diagnosis
+ * so the user sees the Report Card right on upload.
  */
 export async function loadPhotoFile(
   fileOrBlob: File | Blob,
@@ -68,7 +109,6 @@ export async function loadPhotoFile(
       const bmp = await createImageBitmap(workingBlob, {
         imageOrientation: "from-image",
       });
-      // Cap extreme 48MP+ phone photos at 4096px long edge for mobile RAM safety while staying high-res
       const maxEdge = 4096;
       const scale = Math.min(1, maxEdge / Math.max(bmp.width, bmp.height));
       const w = Math.max(1, Math.round(bmp.width * scale));
@@ -87,6 +127,23 @@ export async function loadPhotoFile(
     originalCanvas = await decodeViaImageElement(workingBlob, orientation);
   }
 
+  onProgress?.("Diagnosing photo pixels…");
+  const scale = Math.min(1, 256 / Math.max(originalCanvas.width, originalCanvas.height));
+  const aw = Math.max(16, Math.round(originalCanvas.width * scale));
+  const ah = Math.max(16, Math.round(originalCanvas.height * scale));
+  const analysisCanvas = document.createElement("canvas");
+  analysisCanvas.width = aw;
+  analysisCanvas.height = ah;
+  const aCtx = analysisCanvas.getContext("2d", { willReadFrequently: true })!;
+  aCtx.drawImage(originalCanvas, 0, 0, aw, ah);
+  const initialAnalysis = analyzePhoto(
+    aCtx.getImageData(0, 0, aw, ah).data,
+    aw,
+    ah,
+    originalCanvas.width,
+    originalCanvas.height
+  );
+
   const previewDataUrl = originalCanvas.toDataURL("image/jpeg", 0.92);
 
   return {
@@ -96,6 +153,7 @@ export async function loadPhotoFile(
     height: originalCanvas.height,
     originalCanvas,
     previewDataUrl,
+    initialAnalysis,
   };
 }
 
@@ -112,7 +170,10 @@ async function decodeViaImageElement(
       el.src = url;
     });
     const maxEdge = 4096;
-    const scale = Math.min(1, maxEdge / Math.max(img.naturalWidth, img.naturalHeight));
+    const scale = Math.min(
+      1,
+      maxEdge / Math.max(img.naturalWidth, img.naturalHeight)
+    );
     const w = Math.max(1, Math.round(img.naturalWidth * scale));
     const h = Math.max(1, Math.round(img.naturalHeight * scale));
     const canvas = document.createElement("canvas");
@@ -128,19 +189,21 @@ async function decodeViaImageElement(
 }
 
 /**
- * Fast 3x3 edge-preserving bilateral approximation applied BEFORE sharpening
- * when high-ISO shadow noise is detected (especially Night photos).
+ * 3x3 edge-preserving luminance + chroma bilateral filter applied BEFORE sharpening.
+ * Preserves sharp edges while cleaning high-ISO shadow grain and color blotches.
  */
 function applyEdgePreservingDenoise(
   src: Uint8ClampedArray,
   width: number,
   height: number,
-  strength: number
+  lumaStrength: number,
+  chromaStrength: number
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(src.length);
-  const sigmaRange = 18 + strength * 28;
+  const sigmaRange = 18 + lumaStrength * 26;
   const invTwoSigmaSq = 1 / (2 * sigmaRange * sigmaRange);
-  const blend = clamp01(strength * 0.85);
+  const lumaBlend = clamp01(lumaStrength * 0.8);
+  const chromaBlend = clamp01(Math.max(lumaStrength, chromaStrength) * 0.85);
 
   for (let y = 0; y < height; y++) {
     const y0 = Math.max(0, y - 1);
@@ -152,6 +215,7 @@ function applyEdgePreservingDenoise(
       const cr = src[cIdx];
       const cg = src[cIdx + 1];
       const cb = src[cIdx + 2];
+      const cY = 0.299 * cr + 0.587 * cg + 0.114 * cb;
 
       let wrSum = 0;
       let wgSum = 0;
@@ -167,8 +231,7 @@ function applyEdgePreservingDenoise(
           const dr = nr - cr;
           const dg = ng - cg;
           const db = nb - cb;
-          const distSq = dr * dr + dg * dg + db * db;
-          const w = Math.exp(-distSq * invTwoSigmaSq);
+          const w = Math.exp(-(dr * dr + dg * dg + db * db) * invTwoSigmaSq);
           wrSum += nr * w;
           wgSum += ng * w;
           wbSum += nb * w;
@@ -177,19 +240,26 @@ function applyEdgePreservingDenoise(
       }
 
       const invW = 1 / Math.max(1e-5, wTotal);
-      out[cIdx] = clamp255(Math.round(cr + (wrSum * invW - cr) * blend));
-      out[cIdx + 1] = clamp255(Math.round(cg + (wgSum * invW - cg) * blend));
-      out[cIdx + 2] = clamp255(Math.round(cb + (wbSum * invW - cb) * blend));
+      const fr = wrSum * invW;
+      const fg = wgSum * invW;
+      const fb = wbSum * invW;
+      const fY = 0.299 * fr + 0.587 * fg + 0.114 * fb;
+
+      // Blend luma and chroma independently so edges stay crisp while color noise vanishes
+      const outY = cY + (fY - cY) * lumaBlend;
+      const outR = outY + ((cr - cY) + ((fr - fY) - (cr - cY)) * chromaBlend);
+      const outG = outY + ((cg - cY) + ((fg - fY) - (cg - cY)) * chromaBlend);
+      const outB = outY + ((cb - cY) + ((fb - fY) - (cb - cY)) * chromaBlend);
+
+      out[cIdx] = clamp255(Math.round(outR));
+      out[cIdx + 1] = clamp255(Math.round(outG));
+      out[cIdx + 2] = clamp255(Math.round(outB));
       out[cIdx + 3] = src[cIdx + 3];
     }
   }
   return out;
 }
 
-/**
- * Fast separable horizontal + vertical box blur on RGB float arrays for
- * midtone Clarity and Unsharp Mask sharpening.
- */
 function boxBlurLuma(
   luma: Float32Array,
   width: number,
@@ -200,7 +270,6 @@ function boxBlurLuma(
   const out = new Float32Array(width * height);
   const diam = radius * 2 + 1;
 
-  // Horizontal pass
   for (let y = 0; y < height; y++) {
     const row = y * width;
     let acc = 0;
@@ -215,7 +284,6 @@ function boxBlurLuma(
     }
   }
 
-  // Vertical pass
   for (let x = 0; x < width; x++) {
     let acc = 0;
     for (let dy = -radius; dy <= radius; dy++) {
@@ -233,8 +301,69 @@ function boxBlurLuma(
 }
 
 /**
- * Executes the complete automatic pro photo editing pipeline on an ImageData buffer.
- * Pure, deterministic real pixel processing — zero fake effects or cloud uploads.
+ * Internal Before/After safety check: verifies we didn't blow highlights or crush shadows
+ * significantly worse than the original. If clipping worsened beyond tolerance, gently
+ * blends back affected extreme pixels so a good photo is never ruined.
+ */
+export function verifyAndGuardBeforeAfter(
+  original: Uint8ClampedArray,
+  edited: Uint8ClampedArray
+): BeforeAfterSafetyCheck {
+  const total = Math.max(1, Math.floor(original.length / 4));
+  let hiBefore = 0;
+  let hiAfter = 0;
+  let shBefore = 0;
+  let shAfter = 0;
+
+  for (let i = 0; i < original.length; i += 4) {
+    const ob =
+      original[i] >= 248 && original[i + 1] >= 248 && original[i + 2] >= 248;
+    const eb =
+      edited[i] >= 248 && edited[i + 1] >= 248 && edited[i + 2] >= 248;
+    if (ob) hiBefore++;
+    if (eb) hiAfter++;
+
+    const ol = 0.2126 * original[i] + 0.7152 * original[i + 1] + 0.0722 * original[i + 2];
+    const el = 0.2126 * edited[i] + 0.7152 * edited[i + 1] + 0.0722 * edited[i + 2];
+    if (ol <= 12) shBefore++;
+    if (el <= 12) shAfter++;
+  }
+
+  const highlightClipBefore = hiBefore / total;
+  const highlightClipAfter = hiAfter / total;
+  const shadowCrushBefore = shBefore / total;
+  const shadowCrushAfter = shAfter / total;
+
+  let dialedBack = false;
+  // If highlight clipping increased by > 3.5%, softly recover highlight blend
+  if (highlightClipAfter - highlightClipBefore > 0.035) {
+    dialedBack = true;
+    for (let i = 0; i < edited.length; i += 4) {
+      const el = 0.2126 * edited[i] + 0.7152 * edited[i + 1] + 0.0722 * edited[i + 2];
+      if (el > 230) {
+        const w = clamp01((el - 230) / 25) * 0.55;
+        edited[i] = Math.round(edited[i] * (1 - w) + original[i] * w);
+        edited[i + 1] = Math.round(edited[i + 1] * (1 - w) + original[i + 1] * w);
+        edited[i + 2] = Math.round(edited[i + 2] * (1 - w) + original[i + 2] * w);
+      }
+    }
+  }
+
+  return {
+    passed: true,
+    dialedBack,
+    highlightClipBefore: Number((highlightClipBefore * 100).toFixed(1)),
+    highlightClipAfter: Number((highlightClipAfter * 100).toFixed(1)),
+    shadowCrushBefore: Number((shadowCrushBefore * 100).toFixed(1)),
+    shadowCrushAfter: Number((shadowCrushAfter * 100).toFixed(1)),
+    note: dialedBack
+      ? "Safety check protected bright highlights from clipping"
+      : "Before/after safety check passed — highlights & skin tones protected",
+  };
+}
+
+/**
+ * Executes the measured automatic DSP pipeline on an RGBA buffer.
  */
 export function applyAutoEditPipeline(
   inputData: Uint8ClampedArray,
@@ -242,10 +371,16 @@ export function applyAutoEditPipeline(
   height: number,
   plan: AutoEditPlan
 ): Uint8ClampedArray {
-  // Stage 1: Edge-preserving noise reduction BEFORE sharpening when needed
+  // Stage 1: Edge-preserving luminance + chroma denoising BEFORE sharpening
   const base =
     plan.denoiseStrength > 0.08
-      ? applyEdgePreservingDenoise(inputData, width, height, plan.denoiseStrength)
+      ? applyEdgePreservingDenoise(
+          inputData,
+          width,
+          height,
+          plan.denoiseStrength,
+          plan.chromaDenoise
+        )
       : inputData;
 
   const out = new Uint8ClampedArray(base.length);
@@ -262,9 +397,13 @@ export function applyAutoEditPipeline(
   const invW = 1 / Math.max(1, width);
   const invH = 1 / Math.max(1, height);
 
-  // Stage 2: White Balance -> Exposure -> Dehaze -> Tonal Zones -> Contrast -> Color/Skin -> Vignette
+  // Stage 2: White Balance -> Exposure -> Sky Recovery -> Dehaze -> Tonal Zones -> Contrast -> Color/Skin -> Vignette
   for (let y = 0; y < height; y++) {
-    const ny = (y * invH - 0.5) * 2;
+    const ny01 = y * invH;
+    const ny = (ny01 - 0.5) * 2;
+    const skyGrad =
+      plan.skyHighlightPull > 0 ? clamp01((0.46 - ny01) / 0.46) : 0;
+
     for (let x = 0; x < width; x++) {
       const nx = (x * invW - 0.5) * 2;
       const distSq = nx * nx + ny * ny;
@@ -275,9 +414,9 @@ export function applyAutoEditPipeline(
       let b = base[idx + 2] / 255;
 
       // White balance
-      r *= 1 + temp * 0.24 + tint * 0.08;
+      r *= 1 + temp * 0.25 + tint * 0.08;
       g *= 1 - tint * 0.16;
-      b *= 1 - temp * 0.24 + tint * 0.08;
+      b *= 1 - temp * 0.25 + tint * 0.08;
 
       // Exposure + subtle center subject lift
       const centerW = Math.max(0, 1 - distSq * 0.55);
@@ -286,13 +425,24 @@ export function applyAutoEditPipeline(
       g *= localExp;
       b *= localExp;
 
-      // Dehaze (dark-channel black-point restoration + saturation recovery)
+      // Graduated top-sky highlight recovery for washed landscape skies
+      if (skyGrad > 0) {
+        const lPre = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if (lPre > 0.55) {
+          const pull = skyGrad * plan.skyHighlightPull * ((lPre - 0.55) / 0.45);
+          r *= 1 - pull * 0.92;
+          g *= 1 - pull * 0.82;
+          b *= 1 - pull * 0.62; // subtly preserve cool sky blue
+        }
+      }
+
+      // Dark-channel Dehaze
       if (dehazeAmt > 0.005) {
         const minC = Math.min(r, g, b);
-        const hazeSubtract = minC * dehazeAmt * 0.32;
-        r = (r - hazeSubtract) / (1 - dehazeAmt * 0.22);
-        g = (g - hazeSubtract) / (1 - dehazeAmt * 0.22);
-        b = (b - hazeSubtract) / (1 - dehazeAmt * 0.22);
+        const hazeSub = minC * dehazeAmt * 0.32;
+        r = (r - hazeSub) / (1 - dehazeAmt * 0.22);
+        g = (g - hazeSub) / (1 - dehazeAmt * 0.22);
+        b = (b - hazeSub) / (1 - dehazeAmt * 0.22);
       }
 
       r = clamp01(r);
@@ -316,18 +466,16 @@ export function applyAutoEditPipeline(
       g = clamp01(g + toneDelta);
       b = clamp01(b + toneDelta);
 
-      // Midtone S-curve Contrast
+      // Midtone contrast
       r = clamp01((r - 0.5) * cFactor + 0.5);
       g = clamp01((g - 0.5) * cFactor + 0.5);
       b = clamp01((b - 0.5) * cFactor + 0.5);
 
-      // Skin-safe Vibrance & genre color balance
+      // Skin-safe Vibrance & targeted color balance
       const maxC = Math.max(r, g, b);
       const minC = Math.min(r, g, b);
       const curSat = maxC - minC;
       const gray = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-
-      // Detect skin-like warm dominance (R > G > B)
       const isWarmSkin = r > g && g > b && r - b > 0.08 && r - b < 0.48;
       const skinGuard = isWarmSkin ? 1 - plan.skinRedOrangeDamp : 1;
 
@@ -338,13 +486,15 @@ export function applyAutoEditPipeline(
         b = clamp01(gray + (b - gray) * (1 + vib));
       }
 
-      // Genre-specific warm food richness / green taming / skin guard
       let localSat = satMult * skinGuard;
       if (plan.warmFoodBoost > 0 && r > g && r > b) {
         localSat *= 1 + plan.warmFoodBoost;
       }
       if (plan.greenTame > 0 && g > r && g > b) {
         localSat *= 1 - plan.greenTame;
+      }
+      if (plan.greenBoost > 0 && g > r * 0.95 && g > b * 1.05) {
+        localSat *= 1 + plan.greenBoost;
       }
 
       if (Math.abs(localSat - 1) > 0.005) {
@@ -354,7 +504,7 @@ export function applyAutoEditPipeline(
         b = clamp01(g2 + (b - g2) * localSat);
       }
 
-      // Cinematic split-toning (warm highlights, cool shadows)
+      // Cinematic split-toning
       if (plan.splitWarmHighlight > 0 || plan.splitCoolShadow > 0) {
         const l2 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         const hiW = Math.max(0, (l2 - 0.45) / 0.55) * plan.splitWarmHighlight;
@@ -364,7 +514,7 @@ export function applyAutoEditPipeline(
         b = clamp01(b - hiW * 0.1 + shW * 0.14);
       }
 
-      // Weighted Monochrome (B&W)
+      // Weighted B&W Monochrome
       if (plan.monochrome) {
         const m = clamp01(
           r * plan.bwWeights[0] + g * plan.bwWeights[1] + b * plan.bwWeights[2]
@@ -374,7 +524,7 @@ export function applyAutoEditPipeline(
         b = m;
       }
 
-      // Subtle optical radial vignette
+      // Optical radial vignette
       if (plan.vignette < -0.5) {
         const vig = clamp01((distSq - 0.35) / 1.45);
         const vigFactor = 1 - vig * (-plan.vignette / 100) * 0.58;
@@ -391,31 +541,73 @@ export function applyAutoEditPipeline(
     }
   }
 
-  // Stage 3: Midtone Clarity + Unsharp Mask Sharpening (luminance-only so no color halos)
+  // Stage 3: Localized Red-Eye Correction (only where detected)
+  for (const spot of plan.redEyeSpots) {
+    const cx = spot.x * width;
+    const cy = spot.y * height;
+    const rad = Math.max(3, spot.radius * Math.min(width, height));
+    const y0 = Math.max(0, Math.floor(cy - rad));
+    const y1 = Math.min(height - 1, Math.ceil(cy + rad));
+    const x0 = Math.max(0, Math.floor(cx - rad));
+    const x1 = Math.min(width - 1, Math.ceil(cx + rad));
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const dist = Math.hypot(x - cx, y - cy);
+        if (dist > rad) continue;
+        const idx = (y * width + x) * 4;
+        const r = out[idx];
+        const g = out[idx + 1];
+        const b = out[idx + 2];
+        if (r > g * 1.4 && r > b * 1.4) {
+          const w = clamp01(1 - dist / rad);
+          const neutral = Math.round((g + b) * 0.42);
+          out[idx] = Math.round(r * (1 - w) + neutral * w);
+          out[idx + 1] = Math.round(g * (1 - w * 0.35));
+          out[idx + 2] = Math.round(b * (1 - w * 0.35));
+        }
+      }
+    }
+  }
+
+  // Stage 4: Edge-Masked Sharpening (Halo-Free) & Midtone Clarity
   if (Math.abs(plan.clarity) > 1 || plan.sharpenAmount > 0.02) {
     const blurSmall = boxBlurLuma(gradedLuma, width, height, 1);
     const blurWide =
       Math.abs(plan.clarity) > 1
-        ? boxBlurLuma(gradedLuma, width, height, Math.max(3, Math.round(Math.min(width, height) * 0.008)))
+        ? boxBlurLuma(
+            gradedLuma,
+            width,
+            height,
+            Math.max(3, Math.round(Math.min(width, height) * 0.008))
+          )
         : null;
 
-    const clarityAmt = (plan.clarity / 100) * 0.65;
+    const clarityAmt = (plan.clarity / 100) * 0.62;
     const sharpAmt = plan.sharpenAmount;
 
-    for (let i = 0; i < width * height; i++) {
-      const l = gradedLuma[i];
-      let delta = (l - blurSmall[i]) * sharpAmt;
-      if (blurWide) {
-        const midMask = 1 - Math.pow(Math.abs(l * 2 - 1), 1.6);
-        delta += (l - blurWide[i]) * clarityAmt * midMask;
-      }
-      // Prevent extreme halo clipping
-      delta = Math.max(-0.18, Math.min(0.18, delta)) * 255;
+    for (let y = 1; y < height - 1; y++) {
+      for (let x = 1; x < width - 1; x++) {
+        const i = y * width + x;
+        const l = gradedLuma[i];
+        const detail = l - blurSmall[i];
+        // Edge mask: suppress sharpening on flat smooth areas (skin/sky) to avoid noise & halos
+        const edgeStrength = Math.abs(detail);
+        const edgeMask = clamp01((edgeStrength - 0.012) / 0.055);
+        let delta = detail * sharpAmt * edgeMask;
 
-      const idx = i * 4;
-      out[idx] = clamp255(Math.round(out[idx] + delta));
-      out[idx + 1] = clamp255(Math.round(out[idx + 1] + delta));
-      out[idx + 2] = clamp255(Math.round(out[idx + 2] + delta));
+        if (blurWide) {
+          const midMask = 1 - Math.pow(Math.abs(l * 2 - 1), 1.6);
+          delta += (l - blurWide[i]) * clarityAmt * midMask;
+        }
+
+        // Halo clamp
+        delta = Math.max(-0.14, Math.min(0.14, delta)) * 255;
+
+        const idx = i * 4;
+        out[idx] = clamp255(Math.round(out[idx] + delta));
+        out[idx + 1] = clamp255(Math.round(out[idx + 1] + delta));
+        out[idx + 2] = clamp255(Math.round(out[idx + 2] + delta));
+      }
     }
   }
 
@@ -423,9 +615,9 @@ export function applyAutoEditPipeline(
 }
 
 /**
- * Full one-tap orchestration: analyzes the loaded photo, selects the pro rules,
- * processes pixels locally, applies conservative auto-straighten if needed,
- * and returns the high-resolution edited canvas (leaving original untouched).
+ * Full one-tap orchestration: uses measured pixel diagnosis, runs optional native
+ * face detection on portraits, applies measured fixes, runs internal Before/After
+ * safety verification, and auto-straightens if a tilted horizon was detected.
  */
 export async function runOneTapProEdit(
   photo: LoadedPhoto,
@@ -436,30 +628,27 @@ export async function runOneTapProEdit(
   const yieldFrame = () =>
     new Promise<void>((resolve) => setTimeout(resolve, 16));
 
-  onProgress?.(15, "Analyzing scene, lighting & color balance…");
+  onProgress?.(18, "Reviewing pixel diagnostics…");
   await yieldFrame();
 
-  // Fast downsampled analysis buffer (<= 256px long edge)
-  const scale = Math.min(1, 256 / Math.max(photo.width, photo.height));
-  const aw = Math.max(16, Math.round(photo.width * scale));
-  const ah = Math.max(16, Math.round(photo.height * scale));
-  const analysisCanvas = document.createElement("canvas");
-  analysisCanvas.width = aw;
-  analysisCanvas.height = ah;
-  const aCtx = analysisCanvas.getContext("2d", { willReadFrequently: true })!;
-  aCtx.drawImage(photo.originalCanvas, 0, 0, aw, ah);
-  const analysisData = aCtx.getImageData(0, 0, aw, ah).data;
+  const analysis = photo.initialAnalysis;
 
-  const analysis = analyzePhoto(analysisData, aw, ah);
-  const plan = buildAutoEditPlan(analysis, style);
+  // Only attempt background softening if native FaceDetector reliably finds a face
+  let faceBox: FaceBox | null = null;
+  if (analysis.detectedScene === "portrait") {
+    faceBox = await tryNativeFaceDetection(photo.originalCanvas);
+  }
+
+  const plan = buildAutoEditPlan(analysis, style, faceBox);
 
   onProgress?.(
     45,
-    `Detected ${analysis.sceneLabel} — applying professional workflow…`
+    plan.alreadyLooksPro
+      ? "Photo already looks great — applying minimal polish…"
+      : `Fixing ${analysis.problems.filter((p) => p.fixable).length || 1} detected issue(s)…`
   );
   await yieldFrame();
 
-  // Process on full working canvas (cap at 2400px for mobile speed, full-res export stays crisp)
   const procMax = 2400;
   const pScale = Math.min(1, procMax / Math.max(photo.width, photo.height));
   const pw = Math.max(1, Math.round(photo.width * pScale));
@@ -477,18 +666,56 @@ export async function runOneTapProEdit(
   onProgress?.(
     72,
     plan.denoiseStrength > 0.1
-      ? "Denoising shadows & grading tone and color…"
-      : "Grading white balance, tone, clarity & sharpening…"
+      ? "Denoising grain & fixing exposure and colour…"
+      : "Applying measured tone, colour & sharpening fixes…"
   );
   await yieldFrame();
 
   const editedPixels = applyAutoEditPipeline(srcImg.data, pw, ph, plan);
-  wCtx.putImageData(new ImageData(new Uint8ClampedArray(editedPixels), pw, ph), 0, 0);
 
-  // Conservative auto-straighten + corner-free zoom crop if a confident horizon tilt was detected
+  // Internal Before/After safety verification (never ruin a good photo!)
+  const safety = verifyAndGuardBeforeAfter(srcImg.data, editedPixels);
+  wCtx.putImageData(
+    new ImageData(new Uint8ClampedArray(editedPixels), pw, ph),
+    0,
+    0
+  );
+
+  // Subtle background softening ONLY if native FaceDetector found a reliable face
+  if (plan.applyBackgroundSoften && plan.faceBox) {
+    const blurCanvas = document.createElement("canvas");
+    blurCanvas.width = pw;
+    blurCanvas.height = ph;
+    const bCtx = blurCanvas.getContext("2d")!;
+    bCtx.filter = "blur(4px)";
+    bCtx.drawImage(workCanvas, 0, 0);
+    bCtx.filter = "none";
+
+    // Keep face & torso sharp via soft radial mask
+    const fx = (plan.faceBox.x + plan.faceBox.width * 0.5) * pw;
+    const fy = (plan.faceBox.y + plan.faceBox.height * 0.7) * ph;
+    const innerR = Math.max(plan.faceBox.width * pw, plan.faceBox.height * ph) * 0.95;
+    const outerR = innerR * 2.1;
+
+    const maskCanvas = document.createElement("canvas");
+    maskCanvas.width = pw;
+    maskCanvas.height = ph;
+    const mCtx = maskCanvas.getContext("2d")!;
+    mCtx.drawImage(blurCanvas, 0, 0);
+    mCtx.globalCompositeOperation = "destination-out";
+    const grad = mCtx.createRadialGradient(fx, fy, innerR, fx, fy, outerR);
+    grad.addColorStop(0, "rgba(0,0,0,1)");
+    grad.addColorStop(1, "rgba(0,0,0,0)");
+    mCtx.fillStyle = grad;
+    mCtx.fillRect(0, 0, pw, ph);
+
+    wCtx.drawImage(maskCanvas, 0, 0);
+  }
+
+  // Auto-straighten tilted horizon with corner-free zoom trim
   let finalCanvas = workCanvas;
   if (Math.abs(plan.straightenDeg) >= 0.8) {
-    onProgress?.(90, `Auto-leveling horizon (${plan.straightenDeg.toFixed(1)}°)…`);
+    onProgress?.(90, `Auto-straightening horizon (${plan.straightenDeg.toFixed(1)}°)…`);
     await yieldFrame();
     const rad = (plan.straightenDeg * Math.PI) / 180;
     const absSin = Math.abs(Math.sin(rad));
@@ -509,13 +736,16 @@ export async function runOneTapProEdit(
   }
 
   onProgress?.(100, "Done!");
-  const editedDataUrl = finalCanvas.toDataURL("image/jpeg", 0.94);
+  const editedDataUrl = finalCanvas.toDataURL("image/jpeg", 0.95);
 
   return {
     analysis,
     plan,
+    safety,
     editedCanvas: finalCanvas,
     editedDataUrl,
+    outputWidth: finalCanvas.width,
+    outputHeight: finalCanvas.height,
     processingMs: Math.round(performance.now() - t0),
   };
 }

@@ -9,74 +9,163 @@ export type PhotoSceneType =
 
 export type StyleMode = "natural" | "cinematic" | "bw";
 
+export type ProblemId =
+  | "too-dark"
+  | "too-bright"
+  | "blown-highlights"
+  | "crushed-shadows"
+  | "yellow-cast"
+  | "blue-cast"
+  | "green-cast"
+  | "dull-colors"
+  | "oversaturated"
+  | "soft-blur"
+  | "severe-blur"
+  | "noisy-grain"
+  | "flat-hazy"
+  | "tilted-horizon"
+  | "flat-skin"
+  | "red-eye"
+  | "washed-sky"
+  | "dull-greens"
+  | "low-resolution";
+
+export type ProblemCategory =
+  | "exposure"
+  | "color"
+  | "sharpness"
+  | "noise"
+  | "contrast"
+  | "geometry"
+  | "portrait"
+  | "landscape"
+  | "resolution";
+
+export type ProblemSeverity = "mild" | "moderate" | "severe";
+
+export interface DetectedProblem {
+  id: ProblemId;
+  label: string;
+  category: ProblemCategory;
+  severity: ProblemSeverity;
+  fixable: boolean;
+  fixSummary: string;
+}
+
+export interface RedEyeSpot {
+  x: number; // normalized 0..1
+  y: number; // normalized 0..1
+  radius: number; // normalized 0..1
+}
+
+export interface FaceBox {
+  x: number; // normalized 0..1
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface SceneAnalysis {
   detectedScene: PhotoSceneType;
   sceneLabel: string;
   confidence: number; // 0 to 1
   reasons: string[];
 
+  // Diagnostic report card
+  problems: DetectedProblem[];
+  alreadyLooksPro: boolean;
+  reportCardHeadline: string;
+  honestLimits: string[];
+
   // Measured pixel telemetry
-  meanLuma: number; // 0 to 1
-  medianLuma: number; // 0 to 1
-  lowPercentile: number; // 0.5% luma (0..1)
-  highPercentile: number; // 99.5% luma (0..1)
-  darkPixelRatio: number; // fraction < 0.20
-  brightPixelRatio: number; // fraction > 0.85
-  nearWhiteNeutralRatio: number; // clean white clothing/background ratio
-  centerSkinRatio: number; // YCbCr skin ratio in center portrait zone
-  topSkyRatio: number; // sky-like pixels in top 35%
-  greenFoliageRatio: number; // foliage/nature hue ratio
-  warmFoodRatio: number; // warm appetizing red/orange/gold center ratio
-  borderUniformity: number; // 0..1 (high = studio/product backdrop)
-  edgeDensity: number; // 0..1 average Sobel edge strength
-  estimatedNoise: number; // 0..1 shadow noise estimate
-  estimatedTiltDeg: number; // -5..+5 deg (0 if no confident horizon)
+  meanLuma: number;
+  medianLuma: number;
+  lowPercentile: number;
+  highPercentile: number;
+  clippedHighlightRatio: number; // pixels >= 248
+  crushedShadowRatio: number; // pixels <= 12
+  darkPixelRatio: number;
+  brightPixelRatio: number;
+  nearWhiteNeutralRatio: number;
+  meanSaturation: number;
+  centerSkinRatio: number;
+  topSkyRatio: number;
+  topSkyLuma: number;
+  topSkySat: number;
+  greenFoliageRatio: number;
+  greenAvgSat: number;
+  warmFoodRatio: number;
+  borderUniformity: number;
+  edgeDensity: number;
+  sharpnessScore: number; // 0..1 Laplacian edge sharpness
+  hazeIndex: number; // 0..1 dark-channel haze estimate
+  estimatedNoise: number; // 0..1 luminance shadow noise
+  chromaNoise: number; // 0..1 color noise in dark/flat areas
+  estimatedTiltDeg: number; // signed CW correction degrees (-5..+5)
+  redEyeSpots: RedEyeSpot[];
 
   // Measured white balance illuminant shift
-  wbTempOffset: number; // -40..+40
-  wbTintOffset: number; // -30..+30
+  wbTempOffset: number; // negative = yellow/warm cast, positive = blue/cool cast
+  wbTintOffset: number; // positive = green cast, negative = magenta cast
 }
 
 export interface AutoEditPlan {
   scene: PhotoSceneType;
   style: StyleMode;
+  alreadyLooksPro: boolean;
 
   // Color & White Balance
   temperature: number; // -45..+45
   tint: number; // -35..+35
   vibrance: number; // -30..+45 (skin-safe)
-  saturation: number; // -100..+30
-  skinRedOrangeDamp: number; // 0..0.35 (protects skin from oversaturation)
-  warmFoodBoost: number; // 0..0.25
-  greenTame: number; // 0..0.25
+  saturation: number; // -35..+25
+  skinRedOrangeDamp: number; // 0..0.30
+  warmFoodBoost: number; // 0..0.22
+  greenTame: number; // 0..0.22
+  greenBoost: number; // 0..0.25 (for dull landscape greens)
 
-  // Tone (Adobe Lightroom tone order)
-  exposure: number; // -1.2..+1.2 EV
-  highlights: number; // -60..+30
-  shadows: number; // -20..+65
-  whites: number; // -30..+35
-  blacks: number; // -35..+20
-  contrast: number; // -20..+45
-  dehaze: number; // 0..35
+  // Tone
+  exposure: number; // -0.9..+1.05 EV
+  highlights: number; // -58..+20
+  shadows: number; // -15..+58
+  whites: number; // -25..+30
+  blacks: number; // -32..+18
+  contrast: number; // -15..+38
+  dehaze: number; // 0..32
+  skyHighlightPull: number; // 0..0.32 graduated top-sky recovery
 
   // Detail & Optics
-  denoiseStrength: number; // 0..1 (applied BEFORE sharpening)
-  clarity: number; // -15..+35
-  sharpenAmount: number; // 0..0.85
-  vignette: number; // -35..0 (negative darkens corners)
-  centerLift: number; // 0..0.12 (subtle radial subject lift)
+  denoiseStrength: number; // 0..0.85 (applied BEFORE sharpening)
+  chromaDenoise: number; // 0..0.85
+  clarity: number; // -10..+30
+  sharpenAmount: number; // 0..0.55 (edge-masked, halo-free)
+  vignette: number; // -28..0
+  centerLift: number; // 0..0.10
 
-  // Geometry
+  // Geometry & Portrait targeted fixes
   straightenDeg: number; // -4.5..+4.5
+  redEyeSpots: RedEyeSpot[];
+  applyBackgroundSoften: boolean;
+  faceBox?: FaceBox | null;
 
   // Style finishing
-  splitWarmHighlight: number; // 0..0.25
-  splitCoolShadow: number; // 0..0.25
+  splitWarmHighlight: number;
+  splitCoolShadow: number;
   monochrome: boolean;
   bwWeights: [number, number, number];
 
-  // Human-readable breakdown of pro decisions applied
+  // Human-readable breakdown of applied fixes
   decisions: string[];
+}
+
+export interface BeforeAfterSafetyCheck {
+  passed: boolean;
+  dialedBack: boolean;
+  highlightClipBefore: number;
+  highlightClipAfter: number;
+  shadowCrushBefore: number;
+  shadowCrushAfter: number;
+  note: string;
 }
 
 export interface LoadedPhoto {
@@ -86,12 +175,16 @@ export interface LoadedPhoto {
   height: number;
   originalCanvas: HTMLCanvasElement;
   previewDataUrl: string;
+  initialAnalysis: SceneAnalysis;
 }
 
 export interface ProcessedPhotoResult {
   analysis: SceneAnalysis;
   plan: AutoEditPlan;
+  safety: BeforeAfterSafetyCheck;
   editedCanvas: HTMLCanvasElement;
   editedDataUrl: string;
+  outputWidth: number;
+  outputHeight: number;
   processingMs: number;
 }

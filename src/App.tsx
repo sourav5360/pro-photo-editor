@@ -1,9 +1,11 @@
 import React, { useRef, useState } from "react";
 import {
+  AlertCircle,
   Camera,
   CheckCircle2,
   Download,
   ImagePlus,
+  Info,
   Loader2,
   RefreshCw,
   ShieldCheck,
@@ -22,38 +24,59 @@ const BASE = import.meta.env.BASE_URL;
 interface SampleItem {
   id: string;
   label: string;
-  tag: string;
+  problemTag: string;
   url: string;
   fileName: string;
 }
 
 const SAMPLES: SampleItem[] = [
   {
-    id: "portrait",
-    label: "Portrait",
-    tag: "Overcast · Flat Skin",
-    url: `${BASE}samples/portrait.jpg`,
-    fileName: "sample-portrait.jpg",
+    id: "dark",
+    label: "Too Dark",
+    problemTag: "Underexposed · Crushed shadows",
+    url: `${BASE}samples/dark.jpg`,
+    fileName: "sample-dark.jpg",
   },
   {
-    id: "landscape",
-    label: "Landscape",
-    tag: "Hazy Cliffs · Bright Sky",
-    url: `${BASE}samples/landscape.jpg`,
-    fileName: "sample-landscape.jpg",
+    id: "yellow-cast",
+    label: "Yellow Cast",
+    problemTag: "Warm tungsten colour cast",
+    url: `${BASE}samples/yellow-cast.jpg`,
+    fileName: "sample-yellow-cast.jpg",
   },
   {
-    id: "night",
-    label: "Night Street",
-    tag: "High-ISO Grain · Neon",
+    id: "noisy-night",
+    label: "Noisy Night",
+    problemTag: "High-ISO grain · Blown lamps",
     url: `${BASE}samples/night.jpg`,
-    fileName: "sample-night.jpg",
+    fileName: "sample-noisy-night.jpg",
+  },
+  {
+    id: "hazy-landscape",
+    label: "Hazy Landscape",
+    problemTag: "Washed sky · Flat haze",
+    url: `${BASE}samples/landscape.jpg`,
+    fileName: "sample-hazy-landscape.jpg",
+  },
+  {
+    id: "tilted",
+    label: "Tilted Horizon",
+    problemTag: "Crooked sea horizon (~3°)",
+    url: `${BASE}samples/tilted.jpg`,
+    fileName: "sample-tilted.jpg",
+  },
+  {
+    id: "flat-portrait",
+    label: "Flat Portrait",
+    problemTag: "Overcast · Flat skin tones",
+    url: `${BASE}samples/portrait.jpg`,
+    fileName: "sample-flat-portrait.jpg",
   },
 ];
 
 const STYLE_OPTIONS: { id: StyleMode; label: string; desc: string }[] = [
-  { id: "natural", label: "Natural", desc: "True-to-life pro balance" },
-  { id: "cinematic", label: "Cinematic", desc: "Warm highlights, cool shadows" },
+  { id: "natural", label: "Natural", desc: "True-to-life fix" },
+  { id: "cinematic", label: "Cinematic", desc: "Warm hi, cool shadow" },
   { id: "bw", label: "Black & White", desc: "Fine-art monochrome" },
 ];
 
@@ -73,7 +96,7 @@ export default function App() {
     setError(null);
     setResult(null);
     setBusyLabel("Preparing photograph…");
-    setProgress(10);
+    setProgress(15);
     try {
       const loaded = await loadPhotoFile(blob, fallbackName, (label) =>
         setBusyLabel(label)
@@ -139,8 +162,8 @@ export default function App() {
     if (!photo) return;
     const chosenStyle = overrideStyle ?? style;
     setError(null);
-    setBusyLabel("Analyzing photo…");
-    setProgress(12);
+    setBusyLabel("Diagnosing & fixing photo…");
+    setProgress(15);
     try {
       const processed = await runOneTapProEdit(
         photo,
@@ -195,6 +218,8 @@ export default function App() {
     setStyle("natural");
   };
 
+  const activeAnalysis = result?.analysis ?? photo?.initialAnalysis ?? null;
+
   return (
     <div className="min-h-screen bg-[#0e0f11] text-[#f3f4f6] flex flex-col">
       <input
@@ -217,7 +242,7 @@ export default function App() {
                 Pro Photo Editor
               </h1>
               <p className="text-[11px] text-[#9ca3af] leading-tight">
-                One tap · Zero sliders · Real browser image processing
+                Auto photo fixer · One tap · Zero sliders
               </p>
             </div>
           </div>
@@ -241,14 +266,14 @@ export default function App() {
         {/* STEP 1: Upload / Empty State */}
         {!photo && (
           <div className="flex flex-col gap-6">
-            <div className="text-center pt-2">
+            <div className="text-center pt-1">
               <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">
-                Professional edits in one tap.
+                Automatic Pro Photo Fixer.
               </h2>
               <p className="mt-2 text-sm sm:text-base text-[#9ca3af] max-w-xl mx-auto">
-                Upload any photo. The app analyzes scene type, lighting, and color
-                cast, then applies professional photography rules automatically —
-                no sliders, no watermarks, no account needed.
+                Upload a photo. We measure the actual pixels to spot exposure,
+                colour cast, noise, haze, blur, or tilt — and fix only what needs
+                fixing in one tap.
               </p>
             </div>
 
@@ -269,13 +294,13 @@ export default function App() {
                   fileInputRef.current?.click();
                 }
               }}
-              className={`flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-12 text-center transition-all ${
+              className={`flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-10 text-center transition-all ${
                 isDragging
                   ? "border-[#f59e0b] bg-[#f59e0b]/10"
                   : "border-[#2c313c] bg-[#14171d] hover:border-[#4b5263] hover:bg-[#181c23]"
               }`}
             >
-              <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#1f242d] text-[#f59e0b]">
+              <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#1f242d] text-[#f59e0b]">
                 {busyLabel ? (
                   <Loader2 className="h-7 w-7 animate-spin" />
                 ) : (
@@ -286,16 +311,16 @@ export default function App() {
                 {busyLabel ? busyLabel : "Tap to Upload or Drop a Photo"}
               </span>
               <span className="mt-1.5 text-xs sm:text-sm text-[#9ca3af]">
-                Supports JPG, PNG, WebP, and iPhone HEIC · Original stays untouched
+                JPG, PNG, WebP, or iPhone HEIC · Original untouched · No watermarks
               </span>
             </div>
 
-            {/* Instant Sample Photos */}
+            {/* 6 Diagnostic Problem Test Samples */}
             <div>
               <p className="mb-3 text-center text-xs font-semibold uppercase tracking-wider text-[#9ca3af]">
-                Or test instantly with a real unedited sample
+                Test instantly on 6 real photo problems
               </p>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                 {SAMPLES.map((s) => (
                   <button
                     key={s.id}
@@ -303,18 +328,20 @@ export default function App() {
                     type="button"
                     disabled={Boolean(busyLabel)}
                     onClick={() => void handleSampleClick(s)}
-                    className="group flex sm:flex-col items-center sm:items-stretch gap-3 sm:gap-0 overflow-hidden rounded-xl border border-[#242830] bg-[#14171d] p-2 sm:p-0 text-left transition-colors hover:border-[#f59e0b]/60 hover:bg-[#1a1e26] disabled:opacity-50"
+                    className="group flex flex-col overflow-hidden rounded-xl border border-[#242830] bg-[#14171d] text-left transition-colors hover:border-[#f59e0b]/60 hover:bg-[#1a1e26] disabled:opacity-50"
                   >
                     <img
                       src={s.url}
                       alt={s.label}
-                      className="h-20 w-24 sm:h-36 sm:w-full shrink-0 rounded-lg sm:rounded-none object-cover transition-transform duration-300 group-hover:scale-105"
+                      className="h-28 sm:h-32 w-full object-cover transition-transform duration-300 group-hover:scale-105"
                     />
-                    <div className="sm:p-3">
+                    <div className="p-2.5">
                       <div className="text-sm font-semibold text-white">
                         {s.label}
                       </div>
-                      <div className="text-xs text-[#9ca3af]">{s.tag}</div>
+                      <div className="mt-0.5 text-[11px] text-[#9ca3af] line-clamp-1">
+                        {s.problemTag}
+                      </div>
                     </div>
                   </button>
                 ))}
@@ -323,10 +350,10 @@ export default function App() {
           </div>
         )}
 
-        {/* STEP 2 & 3: Photo Loaded -> One-Tap Edit & Compare */}
-        {photo && (
-          <div className="flex flex-col gap-5">
-            {/* Progress Overlay Bar when processing */}
+        {/* STEP 2 & 3: Photo Loaded -> Report Card -> One-Tap Fix & Compare */}
+        {photo && activeAnalysis && (
+          <div className="flex flex-col gap-4">
+            {/* Progress Bar */}
             {busyLabel && (
               <div className="rounded-xl border border-[#2b303a] bg-[#15181e] p-4">
                 <div className="flex items-center justify-between text-sm font-medium text-white">
@@ -347,6 +374,71 @@ export default function App() {
               </div>
             )}
 
+            {/* Plain-English Diagnostic Report Card */}
+            <div
+              id="diagnostic-report-card"
+              className="mx-auto w-full max-w-3xl rounded-2xl border border-[#262b36] bg-[#14171d] p-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span
+                  id="detected-scene-badge"
+                  className="rounded-full border border-[#f59e0b]/40 bg-[#f59e0b]/15 px-3 py-0.5 text-xs font-semibold text-[#fbbf24]"
+                >
+                  Scene: {activeAnalysis.sceneLabel}
+                </span>
+                <span className="text-[11px] text-[#9ca3af]">
+                  {photo.width} × {photo.height} px
+                </span>
+              </div>
+
+              <p
+                id="report-card-headline"
+                className="mt-2.5 text-sm sm:text-base font-semibold text-white"
+              >
+                {result
+                  ? activeAnalysis.reportCardHeadline
+                  : activeAnalysis.alreadyLooksPro
+                    ? "Already looks professional — no major problems detected"
+                    : `Problems found: ${activeAnalysis.problems.map((p) => p.label).join(", ")}`}
+              </p>
+
+              {/* Problem Pills */}
+              {activeAnalysis.problems.length > 0 && (
+                <div className="mt-2.5 flex flex-wrap gap-1.5">
+                  {activeAnalysis.problems.map((prob) => (
+                    <span
+                      key={prob.id}
+                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                        !prob.fixable
+                          ? "border border-slate-600/50 bg-slate-800/70 text-slate-300"
+                          : result
+                            ? "border border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                            : "border border-amber-500/35 bg-amber-500/15 text-amber-200"
+                      }`}
+                    >
+                      {!prob.fixable ? (
+                        <Info className="h-3 w-3" />
+                      ) : result ? (
+                        <CheckCircle2 className="h-3 w-3" />
+                      ) : (
+                        <AlertCircle className="h-3 w-3" />
+                      )}
+                      {prob.label}
+                      {result && prob.fixable ? " ✓" : ""}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {/* Honest Limits Notice (if any unfixable issue detected) */}
+              {activeAnalysis.honestLimits.length > 0 && (
+                <div className="mt-3 rounded-xl border border-slate-700/60 bg-slate-900/60 px-3 py-2 text-xs text-slate-300">
+                  <strong className="text-slate-200">Honest limit:</strong>{" "}
+                  {activeAnalysis.honestLimits.join(" ")}
+                </div>
+              )}
+            </div>
+
             {/* Image Preview or Before/After Comparison */}
             {result ? (
               <BeforeAfterSlider
@@ -359,30 +451,19 @@ export default function App() {
                 <img
                   src={photo.previewDataUrl}
                   alt={photo.fileName}
-                  className="block max-h-[62vh] w-full object-contain bg-[#0c0d0f]"
+                  className="block max-h-[58vh] w-full object-contain bg-[#0c0d0f]"
                 />
                 <span className="absolute left-3 top-3 rounded-full bg-black/70 px-3 py-1 text-xs font-medium text-[#e5e7eb]">
-                  Original · {photo.width} × {photo.height}
+                  Original
                 </span>
               </div>
             )}
 
-            {/* Optional Style Selector (Only 3 choices — zero sliders) */}
+            {/* Optional Style Selector (3 choices only — zero manual sliders) */}
             <div className="mx-auto w-full max-w-3xl">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="text-xs font-semibold uppercase tracking-wider text-[#9ca3af]">
-                  Style (Optional)
-                </span>
-                {result && (
-                  <span
-                    id="detected-scene-badge"
-                    className="rounded-full border border-[#f59e0b]/40 bg-[#f59e0b]/15 px-3 py-0.5 text-xs font-semibold text-[#fbbf24]"
-                  >
-                    Detected: {result.analysis.sceneLabel}
-                  </span>
-                )}
+              <div className="mb-2 text-xs font-semibold uppercase tracking-wider text-[#9ca3af]">
+                Style (Optional)
               </div>
-
               <div className="grid grid-cols-3 gap-2.5">
                 {STYLE_OPTIONS.map((opt) => {
                   const active = style === opt.id;
@@ -393,7 +474,7 @@ export default function App() {
                       type="button"
                       disabled={Boolean(busyLabel)}
                       onClick={() => handleStyleSelect(opt.id)}
-                      className={`rounded-xl border px-3 py-3 text-left transition-all disabled:opacity-50 ${
+                      className={`rounded-xl border px-3 py-2.5 text-left transition-all disabled:opacity-50 ${
                         active
                           ? "border-[#f59e0b] bg-[#f59e0b]/15 text-white"
                           : "border-[#252932] bg-[#15181e] text-[#cbd5e1] hover:border-[#3b4150]"
@@ -409,7 +490,7 @@ export default function App() {
               </div>
             </div>
 
-            {/* Big Primary Action Buttons */}
+            {/* Primary Action Buttons */}
             <div className="mx-auto flex w-full max-w-3xl flex-col sm:flex-row gap-3">
               {!result ? (
                 <button
@@ -427,10 +508,15 @@ export default function App() {
                   id="btn-download"
                   type="button"
                   onClick={handleDownload}
-                  className="flex flex-1 items-center justify-center gap-2.5 rounded-2xl bg-[#f59e0b] px-6 py-4 text-base font-bold text-[#111317] shadow-lg shadow-[#f59e0b]/20 transition-all hover:bg-[#fbbf24] active:scale-[0.99]"
+                  className="flex flex-1 flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2.5 rounded-2xl bg-[#f59e0b] px-6 py-3.5 text-base font-bold text-[#111317] shadow-lg shadow-[#f59e0b]/20 transition-all hover:bg-[#fbbf24] active:scale-[0.99]"
                 >
-                  <Download className="h-5 w-5" />
-                  <span>Download Edited Photo</span>
+                  <span className="flex items-center gap-2">
+                    <Download className="h-5 w-5" />
+                    <span>Download JPEG</span>
+                  </span>
+                  <span className="text-xs font-semibold opacity-80">
+                    (95% Quality · {result.outputWidth} × {result.outputHeight} px)
+                  </span>
                 </button>
               )}
 
@@ -445,15 +531,15 @@ export default function App() {
               </button>
             </div>
 
-            {/* Transparent Summary of What Pro Rules Were Applied */}
+            {/* Fixes Applied Breakdown & Safety Verification */}
             {result && (
               <div className="mx-auto w-full max-w-3xl rounded-2xl border border-[#22262e] bg-[#14171d] p-4">
-                <div className="mb-2 flex items-center justify-between">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold uppercase tracking-wider text-[#9ca3af]">
-                    Automatic Pro Workflow Applied ({result.processingMs} ms)
+                    Fixes Applied ({result.processingMs} ms)
                   </span>
-                  <span className="text-xs text-[#6b7280]">
-                    Original untouched
+                  <span className="text-xs text-[#34d399]">
+                    {result.safety.note}
                   </span>
                 </div>
                 <ul className="space-y-1.5 text-xs sm:text-sm text-[#d1d5db]">
@@ -472,8 +558,8 @@ export default function App() {
 
       {/* Footer */}
       <footer className="border-t border-[#1c1f26] py-4 text-center text-xs text-[#6b7280]">
-        Pro Photo Editor · Real client-side DSP image processing · No uploads, no
-        watermarks, no ads
+        Pro Photo Editor · Measured local pixel diagnosis &amp; DSP fixing · No
+        uploads, no watermarks, no ads
       </footer>
     </div>
   );
